@@ -1,0 +1,10 @@
+*.vsix
+.test-cache/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.vscode/
+node_modules/
+.env
+dist/

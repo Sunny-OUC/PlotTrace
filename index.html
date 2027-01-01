@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {{csp}} data: blob:; style-src {{csp}}; script-src 'nonce-{{nonce}}'; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>PlotTrace</title>
+  <link rel="stylesheet" href="{{style}}">
+</head>
+<body data-theme="dark">
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-csv" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+      <rect x="5" y="3" width="22" height="26" rx="3"/>
+      <path d="M5 11h22M5 16h22M5 21h22M12 11v18M20 11v18"/>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.7-3.7"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></symbol>
+    <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.7-3.7M8 11h6M11 8v6"/></symbol>
+    <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.7-3.7M8 11h6"/></symbol>
+    <symbol id="i-fit" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9.5v4.5M12 17.2v.1"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M11 3l1.8 5.2L18 10l-5.2 1.8L11 17l-1.8-5.2L4 10l5.2-1.8L11 3Z"/><path d="M19 15.5l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1Z"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V13M12 16.4v.1"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></symbol>
+  </svg>
+
+  <div class="app">
+    <header class="toolbar">
+      <div class="toolbar-inner">
+        <div class="search" id="search-box" role="search">
+          <svg class="icon search-icon" aria-hidden="true"><use href="#i-search"></use></svg>
+          <input id="search-input" type="search" placeholder="搜索产物、脚本或路径，例如 fig、plot.py" aria-label="搜索产物与来源脚本" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+          <button type="button" class="search-clear" id="search-clear" aria-label="清空搜索" title="清空搜索" hidden><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+          <kbd class="search-kbd" aria-hidden="true">/</kbd>
+        </div>
+        <div class="type-chips" id="type-chips" role="group" aria-label="按类型筛选"></div>
+        <div class="toolbar-actions">
+          <button type="button" class="btn refresh-btn" id="refresh-btn" title="重新扫描工作区">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+            <span class="btn-label" id="refresh-label">重新扫描</span>
+          </button>
+          <button type="button" class="btn icon-btn" id="theme-toggle" aria-label="切换到浅色主题" title="切换到浅色主题">
+            <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+            <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="content">
+      <div id="banner" class="banner" role="alert" hidden></div>
+      <div class="graph-area">
+        <label class="directory-picker" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          <select id="directory" aria-label="按产物目录筛选"></select>
+        </label>
+      <section id="state" class="state" aria-live="polite">
+        <div class="state-card">
+          <div class="spinner spinner-lg" aria-hidden="true"></div>
+          <h2 class="state-title">正在扫描工作区…</h2>
+          <p class="state-desc">静态分析脚本中的 savefig、to_csv 等输出路径，不会执行任何代码。</p>
+        </div>
+      </section>
+      <section id="view-graph" class="graph-section" aria-label="溯源图谱" hidden>
+        <div class="graph-shell" id="graph-shell">
+          <svg id="graph" class="graph" tabindex="-1" role="group" aria-label="脚本与产物的溯源关系图"></svg>
+          <div class="graph-tools" role="toolbar" aria-label="图谱视图控制">
+            <button type="button" class="tool-btn" id="zoom-out" title="缩小" aria-label="缩小"><svg class="icon" aria-hidden="true"><use href="#i-zoom-out"></use></svg></button>
+            <span class="zoom-level" id="zoom-level" title="当前缩放比例">100%</span>
+            <button type="button" class="tool-btn" id="zoom-in" title="放大" aria-label="放大"><svg class="icon" aria-hidden="true"><use href="#i-zoom-in"></use></svg></button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <button type="button" class="tool-btn tool-fit" id="zoom-fit" title="缩放到适合画布大小" aria-label="适应画布"><svg class="icon" aria-hidden="true"><use href="#i-fit"></use></svg><span>适应</span></button>
+          </div>
+        </div>
+      </section>
+      </div>
+    </main>
+
+    <footer class="pager" id="pager" hidden>
+      <nav class="pagination" id="pagination" aria-label="分页"></nav>
+    </footer>
+  </div>
+
+  <script nonce="{{nonce}}" src="{{script}}"></script>
+</body>
+</html>

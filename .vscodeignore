@@ -1,0 +1,12 @@
+.git/**
+.vscode/**
+.test-cache/**
+**/__pycache__/**
+**/*.vsix
+**/*.pyc
+test_*
+build.py
+.venv/**
+venv/**
+.env
+dist/**
