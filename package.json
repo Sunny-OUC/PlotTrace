@@ -2,7 +2,7 @@
   "name": "plottrace",
   "displayName": "PlotTrace",
   "description": "轻量离线 Python 绘图溯源：静态分析脚本与图表产物的对应关系，以图谱展示。",
-  "version": "0.4.0",
+  "version": "0.0.1",
   "icon": "plottrace.png",
   "publisher": "local",
   "engines": {

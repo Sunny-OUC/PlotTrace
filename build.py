@@ -64,7 +64,9 @@ def load_metadata() -> dict:
         raise SystemExit("[build] package.json 顶层必须是 JSON 对象")
     name = str(package.get("name") or "plottrace")
     publisher = str(package.get("publisher") or "local.plottrace")
-    version = str(package.get("version") or "0.4.0")
+    version = package.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise SystemExit("[build] package.json 缺少有效的 version 字段")
     display = str(package.get("displayName") or APP_NAME)
     description = str(
         package.get("description")
