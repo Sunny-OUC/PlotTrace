@@ -30,6 +30,7 @@ PACKAGE_FILES = (
     "package.json",
     "plottrace.svg",
     "plottrace.png",
+    "assets/preview.png",
     "index.html",
     "ui.js",
     "style.css",
