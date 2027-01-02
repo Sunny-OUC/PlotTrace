@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {{csp}} data: blob:; style-src {{csp}}; script-src 'nonce-{{nonce}}'; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none';">
   <title>PlotTrace</title>
   <link rel="stylesheet" href="{{style}}">
+  <link rel="stylesheet" href="{{previewStyle}}">
 </head>
 <body data-theme="dark">
   <svg class="sprite" aria-hidden="true" focusable="false">
@@ -26,6 +27,8 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></symbol>
   </svg>
 
   <div class="app">
@@ -37,6 +40,7 @@
           <button type="button" class="search-clear" id="search-clear" aria-label="清空搜索" title="清空搜索" hidden><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
           <kbd class="search-kbd" aria-hidden="true">/</kbd>
         </div>
+        <button type="button" class="chip is-active source-filter" id="source-filter" aria-label="取消脚本筛选" hidden><span></span><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
         <div class="type-chips" id="type-chips" role="group" aria-label="按类型筛选"></div>
         <div class="toolbar-actions">
           <button type="button" class="btn refresh-btn" id="refresh-btn" title="重新扫描工作区">
@@ -58,6 +62,15 @@
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
           <select id="directory" aria-label="按产物目录筛选"></select>
         </label>
+        <div class="sort-controls">
+          <label class="pager-field">
+            <select id="sort-select" class="pager-select" aria-label="排序方式" title="排序方式"></select>
+          </label>
+          <button type="button" class="pager-btn" id="sort-direction" aria-label="切换排序方向（当前升序）" title="切换排序方向（当前升序）">
+            <svg class="icon" aria-hidden="true"><use id="sort-direction-icon" href="#i-arrow-up"></use></svg>
+            <span id="sort-direction-label">升序</span>
+          </button>
+        </div>
       <section id="state" class="state" aria-live="polite">
         <div class="state-card">
           <div class="spinner spinner-lg" aria-hidden="true"></div>
@@ -81,10 +94,19 @@
     </main>
 
     <footer class="pager" id="pager" hidden>
-      <nav class="pagination" id="pagination" aria-label="分页"></nav>
+      <div class="pager-inner">
+        <div class="pager-controls">
+          <label class="pager-field">
+            <span class="pager-label">每页</span>
+            <select id="page-size" class="pager-select" aria-label="每页显示数量" title="每页显示数量"></select>
+          </label>
+        </div>
+        <nav class="pagination" id="pagination" aria-label="分页"></nav>
+      </div>
     </footer>
   </div>
 
+  <script nonce="{{nonce}}" src="{{previewScript}}"></script>
   <script nonce="{{nonce}}" src="{{script}}"></script>
 </body>
 </html>

@@ -11,6 +11,11 @@ const VIEW_TYPE = 'plottrace.panel';
 const MAX_THUMBS = 24;
 const KEY_RE = /^[a-f0-9]{24}$/;
 const IMAGE_RE = /\.(png|jpe?g|webp)$/i;
+const MAX_RASTER_BYTES = 32 * 1024 * 1024;
+const REFRESH_DEBOUNCE_MS = 1500;
+// Directories the scanner ignores; files inside them must not trigger refreshes.
+const SKIP_DIRS = new Set(['.git', '.venv', 'venv', 'node_modules', '__pycache__', '.ipynb_checkpoints', '.vscode']);
+const RELEVANT_FILE_RE = /\.(py|png|jpe?g|webp|pdf|svg|csv)$/i;
 
 function killAll() {
   for (const job of scans.values()) void job.worker.terminate();
@@ -46,6 +51,21 @@ function resolveWithin(rootPath, relPath) {
   const rel = path.relative(root, full);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
   return full;
+}
+
+// Validate a workspace-relative source filter ("src/plot.py"); returns it with forward slashes.
+function normalizeSource(rootPath, source) {
+  if (typeof source !== 'string' || source === '') return null;
+  const slashed = source.replace(/\\/g, '/');
+  if (slashed.startsWith('/') || /^[A-Za-z]:/.test(slashed)) return null;
+  if (slashed.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) return null;
+  const full = resolveWithin(rootPath, slashed);
+  if (!full) return null;
+  return path.relative(path.resolve(rootPath), full).split(path.sep).join('/');
+}
+
+function relativeSlashPath(rootPath, filePath) {
+  return path.relative(path.resolve(rootPath), path.resolve(filePath)).split(path.sep).join('/');
 }
 
 
@@ -102,7 +122,7 @@ function trustedLocalFolder(folder) {
 }
 
 function cacheFor(context, folder) {
-  const storage = context.storageUri || context.globalStorageUri;
+  const storage = context.globalStorageUri;
   const key = crypto.createHash('sha256').update(folder.uri.toString()).digest('hex').slice(0, 20);
   return vscode.Uri.joinPath(storage, 'plottrace-cache', key);
 }
@@ -114,7 +134,7 @@ function acquireScan(context, folder) {
   let job = scans.get(root);
   if (!job) {
     const worker = new Worker(path.join(context.extensionPath, 'scanner.js'), {
-      workerData: { root, cache: cacheFor(context, folder).fsPath },
+      workerData: { root, cache: cacheFor(context, folder).fsPath, legacy: context.storageUri?.fsPath },
     });
     job = { users: 0, worker };
     job.result = new Promise((resolve, reject) => {
@@ -159,7 +179,7 @@ async function traceImage(context, resource) {
   const folder = vscode.workspace.getWorkspaceFolder(uri);
   if (!folder) return notify('showInformationMessage', 'PlotTrace：图片不在当前工作区内。');
   if (!trustedLocalFolder(folder)) return;
-  if (clearing.has(folder.uri.fsPath)) return notify('showInformationMessage', 'PlotTrace：正在清理缓存。');
+  if (clearing.has('*') || clearing.has(folder.uri.fsPath)) return notify('showInformationMessage', 'PlotTrace：正在清理缓存。');
   const scan = acquireScan(context, folder);
   try {
     const {items} = await scan.result;
@@ -192,23 +212,44 @@ function isImage(uri) {
   return uri && isLocalUri(uri) && /\.(png|jpe?g|webp|svg)$/i.test(uri.fsPath);
 }
 
+function isPythonFile(uri) {
+  return !!(uri && isLocalUri(uri) && typeof uri.fsPath === 'string' && /\.py$/i.test(uri.fsPath));
+}
+
 function registerTraceStatus(context) {
   const {window, workspace} = vscode;
-  const item = window.createStatusBarItem('plottrace.trace', vscode.StatusBarAlignment.Right, 100);
-  item.name = 'PlotTrace: 溯源当前图片';
-  item.text = '$(go-to-file) 溯源';
-  item.tooltip = 'PlotTrace：打开当前图片的来源脚本';
-  item.command = 'plottrace.trace';
+  const trace = window.createStatusBarItem('plottrace.trace', vscode.StatusBarAlignment.Right, 100);
+  trace.name = 'PlotTrace: 溯源当前图片';
+  trace.text = '$(go-to-file) 溯源';
+  trace.tooltip = 'PlotTrace：打开当前图片的来源脚本';
+  trace.command = 'plottrace.trace';
+  const outputs = window.createStatusBarItem('plottrace.outputs', vscode.StatusBarAlignment.Right, 99);
+  outputs.name = 'PlotTrace: 查看当前脚本的产物';
+  outputs.text = '$(graph) 查看产物';
+  outputs.tooltip = 'PlotTrace：只看当前 Python 脚本关联的产物';
+  outputs.command = 'plottrace.outputs';
   function update() {
     const uri = activeResource();
-    if (workspace.isTrusted && isImage(uri) && workspace.getWorkspaceFolder(uri)) item.show();
-    else item.hide();
+    const trusted = workspace.isTrusted;
+    const inWorkspace = !!(uri && trusted && typeof workspace.getWorkspaceFolder === 'function'
+      && workspace.getWorkspaceFolder(uri));
+    if (trusted && inWorkspace && isImage(uri)) trace.show();
+    else trace.hide();
+    if (trusted && inWorkspace && isPythonFile(uri)) outputs.show();
+    else outputs.hide();
   }
-  context.subscriptions.push(item,
-    window.tabGroups.onDidChangeTabs(update),
-    window.tabGroups.onDidChangeTabGroups(update),
+  context.subscriptions.push(trace, outputs,
     window.onDidChangeActiveTextEditor(update),
     workspace.onDidChangeWorkspaceFolders(update));
+  if (window.tabGroups && typeof window.tabGroups.onDidChangeTabs === 'function') {
+    context.subscriptions.push(window.tabGroups.onDidChangeTabs(update));
+  }
+  if (window.tabGroups && typeof window.tabGroups.onDidChangeTabGroups === 'function') {
+    context.subscriptions.push(window.tabGroups.onDidChangeTabGroups(update));
+  }
+  if (typeof workspace.onDidGrantWorkspaceTrust === 'function') {
+    context.subscriptions.push(workspace.onDidGrantWorkspaceTrust(update));
+  }
   update();
 }
 
@@ -239,7 +280,7 @@ function withinPixelLimit(data) {
 }
 
 class PlotTraceController {
-  constructor(context, folder, panel, cacheUri) {
+  constructor(context, folder, panel, cacheUri, initialSource) {
     this.context = context;
     this.folder = folder;
     this.rootUri = folder.uri;
@@ -256,20 +297,22 @@ class PlotTraceController {
     this.thumbQueue = [];
     this.thumbBusy = false;
     this.generation = 0;
+    this.source = normalizeSource(this.rootPath, initialSource || '');
+    this.dirty = false;
+    this.refreshTimer = null;
+    this.watcher = null;
     this.disposables = [];
     this.disposables.push(panel.webview.onDidReceiveMessage((msg) => {
       this.onMessage(msg).catch((err) => {
         this.send({ type: 'error', message: '操作失败：' + errText(err) });
       });
     }));
-    this.disposables.push(panel.onDidChangeViewState(() => {
-      // A hidden Webview is destroyed; it cannot answer pending raster requests.
-      if (!panel.visible) this.cancelThumbs();
-    }));
+    this.disposables.push(panel.onDidChangeViewState(() => this.onViewStateChanged()));
     this.disposables.push(panel.onDidDispose(() => {
       if (this.disposed) return;
       this.dispose();
     }));
+    this.setupAutoRefresh();
   }
 
   reveal() {
@@ -301,8 +344,10 @@ class PlotTraceController {
     switch (msg.type) {
       case 'ready':
         this.send({type: 'theme', theme: this.context.globalState?.get('theme', 'dark') || 'dark'});
+        if (this.source) this.send({ type: 'source', source: this.source });
         if (this.data) this.send(this.data);
         else if (!this.scanning) this.requestScan();
+        if (this.dirty && this.panel.visible && this.autoRefreshEnabled()) this.requestScan();
         break;
       case 'theme':
         if (msg.theme === 'dark' || msg.theme === 'light') {
@@ -320,6 +365,16 @@ class PlotTraceController {
       case 'thumbs':
         this.queueThumbs(msg.ids);
         break;
+      case 'preview':
+        await this.handlePreview(msg);
+        break;
+      case 'source': {
+        if (typeof msg.source === 'string') {
+          if (msg.source === '') this.source = null;
+          else this.setSource(msg.source);
+        }
+        break;
+      }
       case 'open':
         await this.openItem(msg);
         break;
@@ -332,6 +387,9 @@ class PlotTraceController {
   requestScan() {
     if (this.disposed) return;
     if (!this.ensureTrusted()) return;
+    // The scan about to start (or the queued rerun) covers every change marked so far.
+    this.clearRefreshTimer();
+    this.dirty = false;
     if (this.scanning) {
       this.pendingScan = true;
       return;
@@ -366,6 +424,108 @@ class PlotTraceController {
     this.generation += 1;
     this.thumbQueue.length = 0;
     this.raster?.finish(null);
+  }
+
+  setSource(source) {
+    this.source = normalizeSource(this.rootPath, source);
+    return this.source;
+  }
+
+  // Tell the Webview which script's outputs to show (only while a source filter is active).
+  sendSource() {
+    if (this.disposed || !this.source) return;
+    this.send({ type: 'source', source: this.source });
+  }
+
+  autoRefreshEnabled() {
+    try {
+      const config = vscode.workspace.getConfiguration('plottrace', this.folder.uri);
+      const value = config && typeof config.get === 'function' ? config.get('autoRefresh') : undefined;
+      return value !== false;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  setupAutoRefresh() {
+    try {
+      const workspace = vscode.workspace;
+      if (typeof workspace.createFileSystemWatcher !== 'function') return;
+      const pattern = typeof vscode.RelativePattern === 'function'
+        ? new vscode.RelativePattern(this.folder, '**/*')
+        : this.rootPath.replace(/\\/g, '/').replace(/\/+$/, '') + '/**/*';
+      const watcher = workspace.createFileSystemWatcher(pattern);
+      if (!watcher) return;
+      this.watcher = watcher;
+      this.disposables.push(watcher);
+      for (const event of ['onDidCreate', 'onDidChange', 'onDidDelete']) {
+        if (typeof watcher[event] === 'function') {
+          const subscription = watcher[event](uri => this.onWatchedFile(uri));
+          if (subscription) this.disposables.push(subscription);
+        }
+      }
+      if (typeof workspace.onDidChangeConfiguration === 'function') {
+        const subscription = workspace.onDidChangeConfiguration(() => this.onAutoRefreshConfigChanged());
+        if (subscription) this.disposables.push(subscription);
+      }
+    } catch (_) { /* Auto refresh is optional; manual refresh still works. */ }
+  }
+
+  onWatchedFile(uri) {
+    if (this.disposed || !this.autoRefreshEnabled()) return;
+    const fsPath = uri && typeof uri.fsPath === 'string' ? uri.fsPath : null;
+    if (!fsPath) return;
+    const rel = path.relative(path.resolve(this.rootPath), path.resolve(fsPath));
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+    if (rel.split(path.sep).some(segment => SKIP_DIRS.has(segment))) return;
+    if (!RELEVANT_FILE_RE.test(fsPath)) return;
+    this.dirty = true;
+    // A hidden panel keeps the dirty flag; the refresh runs once it becomes visible again.
+    if (this.panel.visible) this.scheduleAutoRefresh();
+  }
+
+  scheduleAutoRefresh() {
+    this.clearRefreshTimer();
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      if (this.disposed || !this.autoRefreshEnabled()) return;
+      if (!this.panel.visible) return;
+      this.requestScan();
+    }, REFRESH_DEBOUNCE_MS);
+  }
+
+  clearRefreshTimer() {
+    if (this.refreshTimer !== null) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
+    }
+  }
+
+  onAutoRefreshConfigChanged() {
+    if (this.disposed) return;
+    if (!this.autoRefreshEnabled()) {
+      this.clearRefreshTimer();
+      this.dirty = false;
+      return;
+    }
+    if (this.panel.visible && this.dirty) {
+      this.clearRefreshTimer();
+      this.requestScan();
+    }
+  }
+
+  onViewStateChanged() {
+    if (this.disposed) return;
+    if (!this.panel.visible) {
+      // A hidden Webview is destroyed; it cannot answer pending raster requests.
+      this.cancelThumbs();
+      this.clearRefreshTimer();
+      return;
+    }
+    if (this.dirty && this.autoRefreshEnabled()) {
+      this.clearRefreshTimer();
+      this.requestScan();
+    }
   }
 
 
@@ -421,14 +581,10 @@ class PlotTraceController {
       if (this.disposed || job.gen !== this.generation) return null;
       try {
         const file = resolveWithin(this.rootPath, entry.path);
-        if (!file || !vscode.workspace.isTrusted) continue;
-        const rel = path.relative(await fsp.realpath(this.rootPath), await fsp.realpath(file));
-        if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
-        const stat = await fsp.lstat(file);
-        if (!stat.isFile() || stat.size > 32 * 1024 * 1024) continue;
-        const raw = await fsp.readFile(file);
-        if (!withinPixelLimit(raw)) continue;
-        const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+        if (!file) continue;
+        const raster = await this.readSafeRaster(file);
+        if (!raster) continue;
+        const bytes = raster.bytes;
         if (this.disposed || job.gen !== this.generation) return null;
         const png = await new Promise(resolve => {
           const finish = data => { clearTimeout(timer); this.raster = null; resolve(data); };
@@ -436,6 +592,7 @@ class PlotTraceController {
           this.raster = { id:entry.id, finish };
           this.send({type:'raster', id:entry.id, generation:job.gen, bytes});
         });
+        if (this.disposed || job.gen !== this.generation) return null;
         if (!(png instanceof Uint8Array) || png.length < 24 || png.length > 1024 * 1024) continue;
         const buffer = Buffer.from(png);
         if (buffer.toString('hex',0,8) !== '89504e470d0a1a0a' ||
@@ -459,6 +616,44 @@ class PlotTraceController {
       urls[String(entry.id)] = url;
     }
     return urls;
+  }
+
+  // Hover preview: return the untouched original raster (PNG/JPEG/WebP) under the same safety limits.
+  async handlePreview(msg) {
+    if (this.disposed) return;
+    const id = msg.id;
+    const request = msg.request;
+    const reply = (bytes, size) => {
+      if (this.disposed) return;
+      if (bytes) this.send({ type: 'preview', id, request, bytes, size });
+      else this.send({ type: 'preview', id, request, bytes: null });
+    };
+    try {
+      const items = this.data ? this.data.items : [];
+      if (!Number.isInteger(id) || id < 0 || id >= items.length) { reply(null); return; }
+      const item = items[id];
+      if (!item || typeof item.path !== 'string' || !IMAGE_RE.test(item.path)) { reply(null); return; }
+      const file = resolveWithin(this.rootPath, item.path);
+      if (!file) { reply(null); return; }
+      const raster = await this.readSafeRaster(file);
+      if (this.disposed) return;
+      if (!raster) { reply(null); return; }
+      reply(raster.bytes, raster.size);
+    } catch (_) {
+      reply(null);
+    }
+  }
+
+  // Shared gate for original rasters: trusted local workspace, realpath containment, size and pixel limits.
+  async readSafeRaster(file) {
+    if (!vscode.workspace.isTrusted || !isLocalUri(this.rootUri)) return null;
+    const rel = path.relative(await fsp.realpath(this.rootPath), await fsp.realpath(file));
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    const stat = await fsp.lstat(file);
+    if (!stat.isFile() || stat.size > MAX_RASTER_BYTES) return null;
+    const raw = await fsp.readFile(file);
+    if (!withinPixelLimit(raw)) return null;
+    return { bytes: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), size: raw.byteLength };
   }
 
   async openItem(msg) {
@@ -510,6 +705,8 @@ class PlotTraceController {
     if (this.disposed) return;
     this.disposed = true;
     this.pendingScan = false;
+    this.clearRefreshTimer();
+    this.dirty = false;
     this.cancelThumbs();
     this.scan?.release();
     for (const d of this.disposables.splice(0)) {
@@ -528,6 +725,8 @@ function buildHtml(context, panel) {
     return source
       .split('{{csp}}').join(webview.cspSource)
       .split('{{script}}').join(scriptUri)
+      .split('{{previewScript}}').join(webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, 'preview.js')).toString())
+      .split('{{previewStyle}}').join(webview.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, 'preview.css')).toString())
       .split('{{style}}').join(styleUri)
       .split('{{nonce}}').join(nonce);
   });
@@ -572,53 +771,78 @@ class UnmatchedTree {
 let unmatched;
 const clearing = new Set();
 
-async function clearCache(context) {
-  const folder = current?.folder || pickFolder();
-  if (!trustedLocalFolder(folder)) return;
-  const root = folder.uri.fsPath;
-  const dir = cacheFor(context, folder).fsPath;
+async function clearCache(context, all = false) {
+  const folder = all ? null : current?.folder || pickFolder();
+  if (!all && !trustedLocalFolder(folder)) return;
+  const root = folder?.uri.fsPath;
   const ok = await vscode.window.showWarningMessage(
-    `清理 ${root} 的 PlotTrace 缓存？将关闭该图谱并删除索引与缩略图，不会修改原始文件。`,
+    `清理${all ? '所有工作区' : root}的 PlotTrace 缓存？将关闭相关图谱并删除索引与缩略图，不会修改原始文件。`,
     {modal:true}, '清理');
-  if (ok !== '清理' || clearing.has(root)) return;
-  if (scans.has(root) || (current?.rootPath === root && current.thumbBusy)) {
+  if (ok !== '清理' || clearing.size) return;
+  if ((all ? scans.size : scans.has(root)) || (current?.thumbBusy && (all || current.rootPath === root))) {
     return notify('showInformationMessage', 'PlotTrace：扫描或缩略图生成中，请完成后再清理。');
   }
-  clearing.add(root);
+  clearing.add(all ? '*' : root);
   try {
-    if (current?.rootPath === root) current.dispose();
-    if (unmatched.folder?.uri.fsPath === root) unmatched.update(undefined);
-    // Limit deletion to known cache files, never traverse directories or links.
-    const storage = (context.storageUri || context.globalStorageUri).fsPath;
-    const relative = path.relative(storage, dir).split(path.sep).join('/');
-    if (!/^plottrace-cache\/[a-f0-9]{20}$/.test(relative)) throw Error('缓存目录异常');
-    for (const part of [path.dirname(dir), dir]) {
-      if ((await fsp.lstat(part)).isSymbolicLink()) throw Error('缓存目录是链接，已停止清理');
-    }
-    let removed = 0;
-    for (const entry of await fsp.readdir(dir, {withFileTypes:true})) {
-      if (!entry.isFile() || !/^(?:v[12]\.json|[a-f0-9]{24}\.png)$/.test(entry.name)) continue;
-      await fsp.unlink(path.join(dir, entry.name));
-      removed++;
-    }
+    if (all || current?.rootPath === root) current?.dispose();
+    if (all || unmatched.folder?.uri.fsPath === root) unmatched.update(undefined);
+    const removed = await new Promise((resolve, reject) => {
+      const worker = new Worker(path.join(context.extensionPath, 'cache.js'), {
+        workerData: {globalStorage:context.globalStorageUri.fsPath, legacyStorage:context.storageUri?.fsPath,
+          key:all ? undefined : path.basename(cacheFor(context,folder).fsPath)},
+      });
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', () => reject(new Error('缓存清理已停止')));
+    });
     notify('showInformationMessage', `PlotTrace：已清理 ${removed} 个缓存文件。`);
   } catch (error) {
-    if (error.code === 'ENOENT') notify('showInformationMessage', 'PlotTrace：没有可清理的缓存。');
-    else notify('showErrorMessage', 'PlotTrace：清理失败：' + errText(error));
-  } finally { clearing.delete(root); }
+    notify('showErrorMessage', 'PlotTrace：清理失败：' + errText(error));
+  } finally { clearing.clear(); }
 }
 
 let current = null;
 
-async function openPlot(context) {
-  const folder = pickFolder();
+// "查看产物" entry: only Python .py files; filters the PlotTrace graph to this script's outputs.
+async function showOutputs(context, resource) {
+  const uri = resource && resource.fsPath ? resource : activeResource();
+  if (!isPythonFile(uri)) {
+    return notify('showInformationMessage', 'PlotTrace：请先打开工作区内的 Python 脚本。');
+  }
+  const folder = typeof vscode.workspace.getWorkspaceFolder === 'function'
+    ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+  if (!folder) return notify('showInformationMessage', 'PlotTrace：脚本不在当前工作区内。');
+  if (!trustedLocalFolder(folder)) return;
+  if (clearing.has('*') || clearing.has(folder.uri.fsPath)) return notify('showInformationMessage', 'PlotTrace：正在清理缓存。');
+  const source = normalizeSource(folder.uri.fsPath, relativeSlashPath(folder.uri.fsPath, uri.fsPath));
+  if (!source) return;
+  if (current && !current.disposed && current.rootUri.toString() === folder.uri.toString()) {
+    current.setSource(source);
+    current.reveal();
+    current.sendSource();
+    if (!current.data && !current.scanning) current.requestScan();
+    return;
+  }
+  await openPlot(context, { folder, source });
+}
+
+async function openPlot(context, options = {}) {
+  const folder = options.folder || pickFolder();
   if (!folder) {
     notify('showWarningMessage', 'PlotTrace：请先打开一个文件夹工作区。');
     return;
   }
   if (!trustedLocalFolder(folder)) return;
-  if (clearing.has(folder.uri.fsPath)) return notify('showInformationMessage', 'PlotTrace：正在清理缓存。');
+  if (clearing.has('*') || clearing.has(folder.uri.fsPath)) return notify('showInformationMessage', 'PlotTrace：正在清理缓存。');
   if (current && !current.disposed && current.rootUri.toString() === folder.uri.toString()) {
+    const source = options.source != null ? normalizeSource(current.rootPath, options.source) : null;
+    if (source) {
+      current.setSource(source);
+      current.sendSource();
+    } else if (current.source) {
+      current.setSource(null);
+      current.send({ type: 'source', source: '' });
+    }
     current.reveal();
     current.requestScan();
     return;
@@ -636,7 +860,7 @@ async function openPlot(context) {
     // Only the bundled UI assets and this workspace's cache directory are reachable.
     localResourceRoots: [context.extensionUri, cacheUri],
   });
-  const controller = new PlotTraceController(context, folder, panel, cacheUri);
+  const controller = new PlotTraceController(context, folder, panel, cacheUri, options.source != null ? options.source : null);
   current = controller;
   panel.onDidDispose(() => {
     if (current === controller) current = null;
@@ -664,8 +888,10 @@ function activate(context) {
   context.subscriptions.push(
     unmatched,
     vscode.commands.registerCommand('plottrace.clearCache', () => clearCache(context)),
+    vscode.commands.registerCommand('plottrace.clearAllCaches', () => clearCache(context, true)),
     home, home.onDidChangeVisibility(onVisibility),
     vscode.commands.registerCommand('plottrace.trace', uri => traceImage(context, uri)),
+    vscode.commands.registerCommand('plottrace.outputs', uri => showOutputs(context, uri)),
     vscode.commands.registerCommand('plottrace.open', () => openPlot(context)),
     new vscode.Disposable(() => {
       if (current) {

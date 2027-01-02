@@ -2,7 +2,7 @@
   "name": "plottrace",
   "displayName": "PlotTrace",
   "description": "轻量离线 Python 绘图溯源：静态分析脚本与图表产物的对应关系，以图谱展示。",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "icon": "plottrace.png",
   "publisher": "local",
   "engines": {
@@ -19,10 +19,14 @@
     "graph"
   ],
   "main": "./extension.js",
+  "scripts": {
+    "vscode:uninstall": "node ./uninstall.js"
+  },
   "activationEvents": [
     "onView:plottrace.home",
     "onCommand:plottrace.open",
     "onCommand:plottrace.trace",
+    "onCommand:plottrace.outputs",
     "onStartupFinished"
   ],
   "capabilities": {
@@ -50,6 +54,17 @@
         "icon": "$(go-to-file)"
       },
       {
+        "command": "plottrace.outputs",
+        "title": "查看产物",
+        "category": "PlotTrace",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "plottrace.clearAllCaches",
+        "title": "清理所有工作区缓存",
+        "category": "PlotTrace"
+      },
+      {
         "command": "plottrace.clearCache",
         "title": "清理当前工作区缓存",
         "category": "PlotTrace"
@@ -57,6 +72,11 @@
     ],
     "menus": {
       "editor/title": [
+        {
+          "command": "plottrace.outputs",
+          "when": "resourceScheme == file && resourceExtname =~ /^\\.py$/i",
+          "group": "navigation@90"
+        },
         {
           "command": "plottrace.trace",
           "when": "resourceScheme == file && resourceExtname =~ /^\\.(png|jpg|jpeg|webp|svg)$/i",
@@ -67,6 +87,10 @@
         {
           "command": "plottrace.trace",
           "when": "resourceScheme == file && resourceExtname =~ /^\\.(png|jpg|jpeg|webp|svg)$/i"
+        },
+        {
+          "command": "plottrace.outputs",
+          "when": "false"
         }
       ],
       "view/title": [
@@ -105,7 +129,18 @@
         "view": "plottrace.home",
         "contents": "[打开 PlotTrace 图谱](command:plottrace.open)"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "PlotTrace",
+      "properties": {
+        "plottrace.autoRefresh": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "markdownDescription": "工作区内的 Python 脚本或产物文件发生变化时自动刷新 PlotTrace 图谱（防抖 1.5 秒）。仅在图谱可见时扫描，隐藏期间的变化会在重新显示时补刷新。关闭后可使用「重新扫描」手动刷新。"
+        }
+      }
+    }
   },
   "license": "MIT"
 }

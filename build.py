@@ -23,6 +23,8 @@ APP_NAME = "PlotTrace"
 # Every workspace file that ships inside the VSIX, under extension/<name>.
 PACKAGE_FILES = (
     "scanner.js",
+    "cache.js",
+    "uninstall.js",
     "reader.js",
     "vendor/python.cjs",
     "vendor/NOTICE.txt",
@@ -34,6 +36,8 @@ PACKAGE_FILES = (
     "index.html",
     "ui.js",
     "style.css",
+    "preview.js",
+    "preview.css",
     "README.md",
 )
 

@@ -3,7 +3,10 @@
   'use strict';
 
   var NS = 'http://www.w3.org/2000/svg';
-  var PAGE_SIZE = 8;
+  var DEFAULT_PAGE_SIZE = 8;
+  var PAGE_SIZES = [4, 6, 8, 9, 12, 16, 20, 24];
+  var PAGE_COLS = { 4: 2, 6: 3, 8: 3, 9: 3, 12: 4, 16: 4, 20: 5, 24: 6 };
+  var THUMB_BATCH = 8;
   var THUMB_TIMEOUT = 30000;      // whole display batch budget; re-armed while the host queue makes progress
   var RASTER_TIMEOUT = 20000;     // per-image decode + PNG encode guard (reply bytes:null when exceeded)
   var RASTER_MAX_W = 420;
@@ -18,7 +21,14 @@
     { key: 'pdf', label: 'PDF' },
     { key: 'csv', label: 'CSV' }
   ];
-  var GRAPH_COLS = [0, 1, 2, 3, 2, 3, 3, 3, 3];
+  var SORT_OPTIONS = [
+    { key: 'smart', label: '智能排序', title: '按时间排列同一脚本近期生成的批次' },
+    { key: 'modified', label: '修改时间', title: '严格按修改时间排序；缺少修改时间的条目始终排最后' },
+    { key: 'name', label: '文件名', title: '按文件名自然排序，例如 run_2 排在 run_10 前面' },
+    { key: 'script', label: '来源脚本', title: '按首个来源脚本分组，组内按文件名自然排序；未匹配来源的产物始终排最后' }
+  ];
+  var SORT_KEYS = SORT_OPTIONS.map(function (o) { return o.key; });
+  var NATURAL = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
   var REDUCED_MOTION = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   var api = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
   var vscode = {
@@ -41,10 +51,14 @@
     hostError: '',
     dismissed: '',
     query: '',
+    source: '',
     terms: [],
     type: 'all',
     directory: '',
     page: 1,
+    sort: 'smart',
+    sortDir: 'desc',
+    pageSize: DEFAULT_PAGE_SIZE,
     theme: 'dark',
     thumbUrls: new Map(),
     thumbRequested: new Set(),
@@ -122,24 +136,30 @@
   }
 
   function readPersisted() {
-    var saved = vscode.getState();
-    if (saved && typeof saved === 'object') return saved;
+    var out = {};
     try {
       var raw = window.localStorage.getItem(THEME_KEY);
       if (raw) {
         var parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') return parsed;
+        if (parsed && typeof parsed === 'object') Object.keys(parsed).forEach(function (k) { out[k] = parsed[k]; });
       }
     } catch (err) { /* storage unavailable */ }
-    return {};
+    var saved = vscode.getState();
+    if (saved && typeof saved === 'object') Object.keys(saved).forEach(function (k) { out[k] = saved[k]; });
+    return out;
   }
 
-  function persistTheme(theme) {
+  // Merge partial options (theme, directory, sort, sortDir, pageSize) into persisted webview state.
+  function persistOptions(patch) {
     var saved = readPersisted();
-    saved.theme = theme;
+    Object.keys(patch).forEach(function (k) { saved[k] = patch[k]; });
     vscode.setState(saved);
-    try { window.localStorage.setItem(THEME_KEY, JSON.stringify({ theme: theme })); } catch (err) { /* ignore */ }
+    // Keep paths and searches in the panel only, not in shared preferences.
+    var prefs = { theme: saved.theme, sort: saved.sort, sortDir: saved.sortDir, pageSize: saved.pageSize };
+    try { window.localStorage.setItem(THEME_KEY, JSON.stringify(prefs)); } catch (err) { /* ignore */ }
   }
+
+  function persistTheme(theme) { persistOptions({ theme: theme }); }
 
   function applyTheme(theme, persist, notify) {
     state.theme = theme;
@@ -224,38 +244,151 @@
       };
     });
     var hay = path + ' ' + links.map(function (l) { return l.source; }).join(' ');
-    return { index: index, path: path, modified: src.modified, links: links, hay: hay.toLowerCase() };
+    var modified;
+    if (typeof src.modified === 'number' && isFinite(src.modified)) modified = src.modified;
+    else if (typeof src.modified === 'string' && src.modified.trim() !== '' && isFinite(Number(src.modified))) modified = Number(src.modified);
+    return {
+      index: index,
+      path: path,
+      name: baseName(path),
+      modified: modified,
+      script: links.length ? links[0].source : null,
+      links: links,
+      hay: hay.toLowerCase()
+    };
   }
 
-  // Only use relative output paths supplied by this panel’s workspace scan.
+  // Parent directory of a workspace-relative path ('' = workspace root).
+  function dirOf(path) {
+    var d = dirName(path);
+    return d === '/' ? '' : d;
+  }
+
+  function naturalCompare(a, b) {
+    if (a === b) return 0;
+    var c = NATURAL.compare(a, b);
+    if (c !== 0) return c;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+
+  // Directory options: 全部 / 根目录 / indented hierarchy (parents before children), each with DIRECT child counts.
+  // Only relative output paths supplied by this panel’s workspace scan are used.
+  function setSource(path) {
+    state.source = path;
+    dom.sourceFilter.hidden = !path;
+    dom.sourceFilter.title = path + " · 取消脚本筛选";
+    dom.sourceFilter.firstElementChild.textContent = path;
+    if (state.loaded) rebuildDirectories();
+  }
+
+  function matchesSource(item) {
+    return !state.source || item.links.some(function (link) { return link.source === state.source; });
+  }
+
   function rebuildDirectories() {
-    var dirs = new Set();
+    var count = 0;
+    var direct = new Map();
+    var allDirs = new Set();
     state.items.forEach(function (item) {
-      var dir = dirName(item.path);
-      if (!dir) dirs.add('.');
-      while (dir && dir !== '/' && !dirs.has(dir)) {
-        dirs.add(dir);
-        dir = dirName(dir);
+      if (!matchesSource(item)) return;
+      count++;
+      var dir = dirOf(item.path);
+      direct.set(dir, (direct.get(dir) || 0) + 1);
+      var d = dir;
+      while (d) {
+        if (allDirs.has(d)) break;
+        allDirs.add(d);
+        d = dirOf(d);
       }
     });
-    var options = [new Option('全部目录', '')];
-    if (dirs.has('.')) options.push(new Option('仅根目录', '.'));
-    dirs.delete('.');
-    var names = Array.from(dirs).sort(new Intl.Collator('zh-CN', {numeric:true}).compare);
-    names.forEach(function (name) { options.push(new Option(name, name)); });
+    var nodes = Array.from(allDirs).map(function (p) {
+      var segs = p.split('/');
+      return { path: p, name: segs[segs.length - 1], depth: segs.length - 1, count: direct.get(p) || 0 };
+    });
+    nodes.sort(function (a, b) {
+      var as = a.path.split('/'), bs = b.path.split('/');
+      var n = Math.min(as.length, bs.length);
+      for (var i = 0; i < n; i++) {
+        var c = naturalCompare(as[i], bs[i]);
+        if (c) return c;
+      }
+      return as.length - bs.length;
+    });
+    var options = [];
+    var allOpt = new Option('全部目录（' + count + '）', '');
+    allOpt.title = '显示所有目录中的产物';
+    options.push(allOpt);
+    var rootOpt = new Option('根目录（' + (direct.get('') || 0) + '）', '.');
+    rootOpt.title = '仅显示工作区根目录下的直接产物';
+    options.push(rootOpt);
+    nodes.forEach(function (n) {
+      var opt = new Option('\u00A0\u00A0'.repeat(n.depth) + (n.depth ? '└ ' : '') + n.name + '（' + n.count + '）', n.path);
+      opt.title = n.path + ' · 仅直接子项 ' + n.count + ' 个';
+      options.push(opt);
+    });
     dom.directory.replaceChildren(...options);
-    selectDirectory(options.some(function (opt) { return opt.value === state.directory; }) ? state.directory : '');
+    var next = options.some(function (o) { return o.value === state.directory; }) ? state.directory : '';
+    selectDirectory(next);
   }
 
   function selectDirectory(value) {
     state.directory = dom.directory.value = value;
-    dom.directory.title = dom.directory.selectedOptions[0]?.text || '全部目录';
-    vscode.setState(Object.assign({}, vscode.getState(), {directory: value}));
+    var opt = dom.directory.selectedOptions[0];
+    dom.directory.title = opt?.title || opt?.text || '全部目录';
+    persistOptions({ directory: value });
   }
 
   function inDirectory(item) {
-    if (state.directory === '.') return !item.path.includes('/');
-    return !state.directory || item.path.startsWith(state.directory + '/');
+    if (!matchesSource(item)) return false;
+    var dir = dirOf(item.path);
+    if (state.directory === '') return true;
+    if (state.directory === '.') return dir === '';
+    return dir === state.directory; // exact direct children only, never descendants
+  }
+
+  // Scanner order is newest batch first.
+  // Every ordering falls back to the original input index so equal keys stay stable and open/thumbnail ids keep working.
+  function sortEntries(list) {
+    var dir = state.sortDir === 'desc' ? -1 : 1;
+    var mode = state.sort;
+    var arr = list.slice();
+    if (mode === 'smart') {
+      if (dir > 0) arr.reverse();
+      return arr;
+    }
+    arr.sort(function (a, b) {
+      var c = 0;
+      if (mode === 'modified') {
+        var ah = Number.isFinite(a.modified), bh = Number.isFinite(b.modified);
+        if (ah && bh) c = a.modified < b.modified ? -1 : a.modified > b.modified ? 1 : 0;
+        else if (ah !== bh) return ah ? -1 : 1;   // missing modified time always last
+        if (c !== 0) return c * dir;
+        return a.index - b.index;
+      }
+      if (mode === 'name') {
+        c = naturalCompare(a.name, b.name);
+        if (c === 0) c = naturalCompare(a.path, b.path);
+        if (c !== 0) return c * dir;
+        return a.index - b.index;
+      }
+      // 'script': group by primary (first listed) source script; unmatched items always last.
+      var as = a.script, bs = b.script;
+      if (as === null || bs === null) {
+        if (as === null && bs === null) {
+          c = naturalCompare(a.name, b.name);
+          if (c === 0) c = naturalCompare(a.path, b.path);
+          if (c !== 0) return c * dir;
+          return a.index - b.index;
+        }
+        return as === null ? 1 : -1;
+      }
+      c = naturalCompare(baseName(as), baseName(bs)) || naturalCompare(as, bs);
+      if (c === 0) c = naturalCompare(a.name, b.name);
+      if (c === 0) c = naturalCompare(a.path, b.path);
+      if (c !== 0) return c * dir;
+      return a.index - b.index;
+    });
+    return arr;
   }
 
   function filteredEntries() {
@@ -263,7 +396,7 @@
     var terms = q ? Array.from(new Set(q.split(/\s+/).filter(Boolean))) : [];
     state.terms = terms;
     var type = state.type;
-    return state.items.filter(function (it) {
+    var list = state.items.filter(function (it) {
       if (!inDirectory(it)) return false;
       if (type !== 'all' && categoryOf(it.path) !== type) return false;
       if (!terms.length) return true;
@@ -272,6 +405,7 @@
       }
       return true;
     });
+    return sortEntries(list);
   }
 
   function pageList(cur, total) {
@@ -389,6 +523,16 @@
     clearThumbTimers();
     var raw = Array.isArray(msg.items) ? msg.items : [];
     state.items = raw.map(normalizeItem);
+    if (!state.loaded) {
+      var view = vscode.getState()?.view;
+      if (view && view.source === state.source) {
+        state.page = view.page;
+        state.type = view.type;
+        state.directory = view.directory;
+        state.query = dom.searchInput.value = view.query;
+        syncSearch();
+      }
+    }
     rebuildDirectories();
     state.errors = Array.isArray(msg.errors) ? msg.errors.filter(function (x) { return typeof x === 'string' && x; }) : [];
     state.loaded = true;
@@ -433,6 +577,10 @@
     var msg = event.data;
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'data') onData(msg);
+    else if (msg.type === 'source' && typeof msg.source === 'string') {
+      setSource(msg.source);
+      clearFilters(false);
+    }
     else if (msg.type === 'thumbs') onThumbs(msg);
     else if (msg.type === 'raster') onRaster(msg);
     else if (msg.type === 'error') onError(msg);
@@ -454,12 +602,12 @@
       if (state.thumbUrls.has(id) || state.thumbRequested.has(id) || state.thumbFailed.has(id)) return;
       want.push(id);
     });
-    for (var i = 0; i < want.length; i += PAGE_SIZE) {
+    for (var i = 0; i < want.length; i += THUMB_BATCH) {
       (function (batch) {
         batch.forEach(function (id) { state.thumbRequested.add(id); });
         post({ type: 'thumbs', ids: batch });
         armThumbBatch(batch);
-      })(want.slice(i, i + PAGE_SIZE));
+      })(want.slice(i, i + THUMB_BATCH));
     }
   }
 
@@ -696,7 +844,11 @@
     return b;
   }
 
-  function clearFilters() {
+  function clearFilters(focusSearch) {
+    if (focusSearch !== false && state.source) {
+      post({ type: 'source', source: '' });
+      setSource('');
+    }
     selectDirectory('');
     state.query = '';
     state.type = 'all';
@@ -704,7 +856,7 @@
     if (dom.searchInput) dom.searchInput.value = '';
     syncSearch();
     render();
-    if (dom.searchInput) dom.searchInput.focus();
+    if (focusSearch !== false) dom.searchInput.focus();
   }
 
   function renderState(mode) {
@@ -736,7 +888,8 @@
       var q = state.query.trim();
       var desc = q
         ? '没有同时匹配「' + q + '」的产物。试试更短的关键词，或清除搜索与筛选。'
-        : '当前类型筛选下没有产物，换个类型或查看全部。';
+        : state.source ? '当前脚本和筛选条件下没有匹配的产物。可点击脚本路径旁的 × 查看其他脚本。'
+          : '当前目录或类型下没有产物，换个筛选条件或查看全部。';
       card.append(
         h('div', { class: 'state-art' }, icon('search')),
         h('h2', { class: 'state-title' }, '没有找到匹配的产物'),
@@ -842,7 +995,7 @@
     var PAD = 32, SRC_W = 214, SRC_H = 48, ART_W = 172, ART_H = 140;
     var COL_GAP = 30, ROW_GAP = 30, COL_OFFSET = 92, SRC_GAP = 22;
     var n = entries.length;
-    var cols = GRAPH_COLS[n] || 6;
+    var cols = PAGE_COLS[state.pageSize] || PAGE_COLS[DEFAULT_PAGE_SIZE]; // layout columns follow the chosen page size
     var rows = Math.ceil(n / cols);
     var AX = PAD + SRC_W + COL_OFFSET;
 
@@ -858,6 +1011,7 @@
     var sourceMap = new Map();
     entries.forEach(function (e) {
       e.links.forEach(function (link, li) {
+        if (state.source && link.source !== state.source) return;
         var s = sourceMap.get(link.source);
         if (!s) {
           s = { name: link.source, links: [], sum: 0, count: 0, y: 0 };
@@ -1182,8 +1336,10 @@
   function renderPagination(mode, total, totalPages) {
     var nav = dom.pagination;
     nav.replaceChildren();
-    var show = mode === 'view' && total > PAGE_SIZE && totalPages > 1;
-    dom.pager.hidden = !show;
+    // Footer (sort / direction / page size) stays reachable whenever there is scanned data, even with one page.
+    var hasItems = state.loaded && state.items.length > 0 && (mode === 'view' || mode === 'nomatch');
+    dom.pager.hidden = !hasItems;
+    var show = mode === 'view' && totalPages > 1;
     nav.hidden = !show;
     if (!show) return;
     nav.append(h('span', { class: 'page-meta' }, '第 ' + state.page + ' / ' + totalPages + ' 页'));
@@ -1212,18 +1368,80 @@
     nav.append(next);
   }
 
+  /* ---------------- footer controls: sort / direction / page size ---------------- */
+
+  function buildFooterControls() {
+    var sortOpts = SORT_OPTIONS.map(function (o) {
+      var opt = new Option(o.label, o.key);
+      opt.title = o.title;
+      return opt;
+    });
+    dom.sortSelect.replaceChildren(...sortOpts);
+    var sizeOpts = PAGE_SIZES.map(function (n) {
+      var opt = new Option(n + ' 个', String(n));
+      opt.title = '每页 ' + n + ' 个 · 每行 ' + (PAGE_COLS[n] || 3) + ' 个';
+      return opt;
+    });
+    dom.pageSize.replaceChildren(...sizeOpts);
+  }
+
+  function syncFooterControls() {
+    if (dom.sortSelect && dom.sortSelect.value !== state.sort) dom.sortSelect.value = state.sort;
+    if (dom.pageSize && dom.pageSize.value !== String(state.pageSize)) dom.pageSize.value = String(state.pageSize);
+    var asc = state.sortDir !== 'desc';
+    if (dom.sortDirLabel) dom.sortDirLabel.textContent = asc ? '升序' : '降序';
+    if (dom.sortDirIcon) dom.sortDirIcon.setAttribute('href', asc ? '#i-arrow-up' : '#i-arrow-down');
+    if (dom.sortDirBtn) {
+      var text = '当前' + (asc ? '升序' : '降序') + '，点击切换为' + (asc ? '降序' : '升序');
+      dom.sortDirBtn.setAttribute('aria-label', '切换排序方向：' + text);
+      dom.sortDirBtn.title = '切换排序方向：' + text;
+    }
+  }
+
+  function setSort(key) {
+    if (SORT_KEYS.indexOf(key) === -1 || key === state.sort) return;
+    state.sort = key;
+    state.sortDir = key === 'smart' || key === 'modified' ? 'desc' : 'asc';
+    state.page = 1;
+    persistOptions({ sort: key, sortDir: state.sortDir });
+    render();
+  }
+
+  function toggleSortDir() {
+    state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
+    state.page = 1;
+    persistOptions({ sortDir: state.sortDir });
+    render();
+  }
+
+  function setPageSize(n) {
+    var size = Number(n);
+    if (PAGE_SIZES.indexOf(size) === -1 || size === state.pageSize) return;
+    state.pageSize = size;
+    state.page = 1;
+    persistOptions({ pageSize: size });
+    render();
+  }
+
   /* ---------------- main render ---------------- */
 
   function render() {
+    window.plotPreview.reset();
     var entries = filteredEntries();
     var total = entries.length;
-    var totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    var pageSize = state.pageSize;
+    var totalPages = Math.max(1, Math.ceil(total / pageSize));
     state.totalPages = totalPages;
     state.page = clamp(state.page, 1, totalPages);
-    var start = (state.page - 1) * PAGE_SIZE;
-    var pageEntries = entries.slice(start, start + PAGE_SIZE);
+    if (state.loaded) {
+      var view = { source: state.source, query: state.query, type: state.type, directory: state.directory, page: state.page };
+      vscode.setState(Object.assign({}, vscode.getState(), { view: view }));
+    }
+    var start = (state.page - 1) * pageSize;
+    var pageEntries = entries.slice(start, start + pageSize);
 
     updateChips();
+    syncFooterControls();
     renderBanner();
 
     var mode = 'view';
@@ -1266,6 +1484,9 @@
       state.page = 1;
       render();
     });
+    dom.sortSelect.addEventListener('change', function () { setSort(dom.sortSelect.value); });
+    dom.sortDirBtn.addEventListener('click', toggleSortDir);
+    dom.pageSize.addEventListener('change', function () { setPageSize(dom.pageSize.value); });
     dom.refreshBtn.addEventListener('click', refresh);
     dom.themeToggle.addEventListener('click', function () {
       if (themeAnnounceTimer) { clearTimeout(themeAnnounceTimer); themeAnnounceTimer = 0; }
@@ -1366,6 +1587,8 @@
     dom.refreshLabel = $('refresh-label');
     dom.themeToggle = $('theme-toggle');
     dom.searchBox = $('search-box');
+    dom.sourceFilter = $('source-filter');
+    dom.sourceFilter.addEventListener('click', clearFilters);
     dom.searchInput = $('search-input');
     dom.searchClear = $('search-clear');
     dom.typeChips = $('type-chips');
@@ -1380,17 +1603,29 @@
     dom.zoomLevel = $('zoom-level');
     dom.pagination = $('pagination');
     dom.pager = $('pager');
+    dom.sortSelect = $('sort-select');
+    dom.sortDirBtn = $('sort-direction');
+    dom.sortDirLabel = $('sort-direction-label');
+    dom.sortDirIcon = $('sort-direction-icon');
+    dom.pageSize = $('page-size');
 
-    if (!dom.refreshBtn || !dom.searchInput || !dom.graphSvg || !dom.themeToggle || !dom.pager) {
+    if (!dom.refreshBtn || !dom.searchInput || !dom.graphSvg || !dom.themeToggle || !dom.pager ||
+        !dom.sortSelect || !dom.pageSize || !dom.sortDirBtn) {
       return; /* unexpected document; stay quiet */
     }
 
     var saved = readPersisted();
-    state.directory = saved.directory || '';
+    state.directory = typeof saved.directory === 'string' ? saved.directory : '';
+    state.sort = SORT_KEYS.indexOf(saved.sort) !== -1 ? saved.sort : 'smart';
+    state.sortDir = saved.sortDir === 'asc' ? 'asc' : 'desc';
+    var savedSize = Number(saved.pageSize);
+    state.pageSize = PAGE_SIZES.indexOf(savedSize) !== -1 ? savedSize : DEFAULT_PAGE_SIZE;
     applyTheme(normalizeTheme(saved.theme) || 'dark', true, false);
     buildChips();
+    buildFooterControls();
     bindEvents();
     setupGraphObserver();
+    window.plotPreview.init(post, function (index) { return state.items[index]; });
     syncSearch();
     updateRefreshButton();
     render();

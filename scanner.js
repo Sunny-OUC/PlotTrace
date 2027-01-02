@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const {parentPort, workerData} = require('worker_threads');
 const {read} = require('./reader');
+const {cleanWorkspace, cleanStorage} = require('./cache');
 const skip = new Set(['.git','.venv','venv','node_modules','__pycache__','.ipynb_checkpoints','.vscode']);
 const slash = file => file.split(path.sep).join('/');
 const fold = process.platform === 'win32' ? s => s.toLowerCase() : s => s;
@@ -64,7 +65,8 @@ function candidates(pattern, root, file, files) {
   return found;
 }
 
-function scan(root, cache) {
+function scan(root, cache, legacy) {
+  let complete = true;
   const index = path.join(cache, 'v2.json');
   fs.mkdirSync(cache, {recursive:true});
   let old = {};
@@ -79,13 +81,13 @@ function scan(root, cache) {
     const base = pending.pop();
     let entries;
     try { entries = fs.readdirSync(base, {withFileTypes:true}); }
-    catch (err) { if (base === root) throw err; continue; }
+    catch (err) { if (base === root) throw err; complete = false; continue; }
     for (const entry of entries) {
       const p = path.join(base,entry.name);
       if (entry.isDirectory() && !skip.has(entry.name)) pending.push(p);
       if (!entry.isFile() || !/.(py|png|jpe?g|webp|pdf|svg|csv)$/i.test(p)) continue;
       let stat;
-      try { stat = fs.lstatSync(p,{bigint:true}); } catch { continue; }
+      try { stat = fs.lstatSync(p,{bigint:true}); } catch { complete = false; continue; }
       if (!stat.isFile()) continue;
       const stamp = `${stat.mtimeNs}:${stat.size}`;
       if (/.py$/i.test(p)) scripts.set(p,stamp);
@@ -133,8 +135,14 @@ function scan(root, cache) {
   // Keep inferred outputs, not unrelated script constants.
   for (const record of Object.values(records)) delete record.env;
   fs.writeFileSync(index,JSON.stringify({engine:1,records}));
+  if (complete) {
+    try {
+      cleanWorkspace(cache, new Set(Array.from(files.values(), item => item.key)));
+      if (legacy && legacy !== path.dirname(path.dirname(cache))) cleanStorage(legacy, path.basename(cache));
+    } catch { /* A busy cache file can be retried on the next scan. */ }
+  }
   return {items:recentFirst([...files.values()]), scripts:scripts.size, errors, parsed:parsed.size};
 }
 
-if (parentPort) parentPort.postMessage(scan(workerData.root,workerData.cache));
+if (parentPort) parentPort.postMessage(scan(workerData.root,workerData.cache,workerData.legacy));
 module.exports = {scan};
